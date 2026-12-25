@@ -454,3 +454,374 @@ class UsbPort{
       else if (key === 'ArrowRight') dir = 'next';
       else if (key === 'Enter') dir = 'sel';
       else if (key === 'Backspac
+	  d /> LF</label>
+      <button id="btnSend">Send</button>
+      <button id="btnClear" class="ghost">Clear</button>
+      <button id="btnSave" class="ghost">Save Log</button>
+      <span class="hint">Tip: Enter to send • <span class="kbd">Ctrl</span>+<span class="kbd">K</span> clear</span>
+    </footer>
+  </main>
+
+  <!-- Navigator Dialog -->
+  <div class="backdrop" id="navBackdrop" aria-hidden="true">
+    <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="navTitle">
+      <header>
+        <div class="left">
+          <strong id="navTitle">Device Navigator</strong>
+        </div>
+        <div class="right">
+          <button id="btnDump" class="btn">display dump</button>
+          <select id="autoReload">
+            <option value="0" selected>No auto-reload</option>
+            <option value="1000">Auto: 1s</option>
+            <option value="2000">Auto: 2s</option>
+            <option value="5000">Auto: 5s</option>
+          </select>
+          <button id="btnCloseNav" class="ghost">Close</button>
+        </div>
+      </header>
+      <div class="body">
+        <div class="nav-wrap">
+          <canvas id="navigator-screen" width="320" height="240"></canvas>
+          <div>
+            <div class="pad">
+              <div class="row">
+                <button class="navbtn" data-dir="NextPage" title="Next Page">Pg↑</button>
+                <button class="navbtn" data-dir="Up" title="Up">▲</button>
+                <button class="navbtn" data-dir="Menu" title="Long Press">M</button>
+              </div>
+              <div class="row">
+                <button class="navbtn" data-dir="Prev" title="Left">◀</button>
+                <button class="navbtn ok" data-dir="Sel" title="Select/OK"></button>
+                <button class="navbtn" data-dir="Next" title="Right">▶</button>
+              </div>
+              <div class="row">
+                <button class="navbtn" data-dir="PrevPage" title="Previous Page">Pg↓</button>
+                <button class="navbtn" data-dir="Down" title="Down">▼</button>
+                <button class="navbtn" data-dir="Esc" title="Back">⟲</button>
+              </div>
+            </div>
+            <div class="tiny" style="margin-top:8px">
+              Arrows = Navigation • OK = Select • Back = ⟲ • Pg↑/Pg↓ • M = Long press<br>
+              keys: ←↑→↓ / Enter / Backspace / PageUp / PageDown / M • R = Reload
+            </div>
+          </div>
+        </div>
+      </div>
+      <footer>
+        <span class="hint grow">After each command, you can force reload using <b>Reload</b>.</span>
+        <button id="btnReload" class="primary">Reload</button>
+      </footer>
+    </div>
+  </div>
+
+  <script>
+// ===== Serial lewat WebUSB (Android) =====
+const usbSerial = {
+  async requestPort({filters}){
+    const dev = await navigator.usb.requestDevice({filters: filters.map(f=>({vendorId:f.usbVendorId}))});
+    return new UsbPort(dev);
+  },
+  addEventListener(){}
+};
+class UsbPort{
+  constructor(d){ this.d=d; }
+  async open({baudRate}){
+    const d=this.d;
+    await d.open();
+    if(!d.configuration) await d.selectConfiguration(1);
+    const all=d.configuration.interfaces;
+    const vid=d.vendorId, ch34=vid===0x1A86 && [0x7523,0x7522,0x5523].includes(d.productId);
+    const cp=vid===0x10C4;
+    const bulk=i=>i.alternate.endpoints.filter(e=>e.type==='bulk').length>=2;
+    const data=(!ch34&&!cp && all.find(i=>i.alternate.interfaceClass===10&&bulk(i))) || all.find(bulk);
+    if(!data) throw new Error('Chip USB ini belum didukung');
+    const ctrl=all.find(i=>i.alternate.interfaceClass===2);
+    this.iface=data.interfaceNumber;
+    if(ctrl && !ch34 && !cp) await d.claimInterface(ctrl.interfaceNumber);
+    await d.claimInterface(this.iface);
+    this.in=data.alternate.endpoints.find(e=>e.type==='bulk'&&e.direction==='in');
+    this.out=data.alternate.endpoints.find(e=>e.type==='bulk'&&e.direction==='out');
+    const send=async(requestType,recipient,request,value,index,body)=>{
+      const r=await d.controlTransferOut({requestType,recipient,request,value,index},body);
+      if(r.status!=='ok') throw new Error('Setting USB gagal');
+    };
+    const u32=new DataView(new ArrayBuffer(4)); u32.setUint32(0,baudRate,true);
+    if(cp){
+      const i=this.iface;
+      await send('vendor','interface',0x00,1,i);
+      await send('vendor','interface',0x1E,0,i,u32.buffer);
+      await send('vendor','interface',0x03,0x0800,i);
+      await send('vendor','interface',0x07,0x0300,i);
+    } else if(ch34){
+      let factor=Math.floor(1532620800/baudRate), div=3;
+      while(factor>0xfff0 && div){ factor>>=3; div--; }
+      factor=0x10000-factor;
+      if(baudRate===921600){ factor=0xf300; div=7; }
+      await send('vendor','device',0xA1,0,0);
+      await send('vendor','device',0x9A,0x1312,(factor&0xff00)|div|0x80);
+      await send('vendor','device',0x9A,0x2518,0x00C3);
+      await send('vendor','device',0xA4,0xFFFF,0);
+    } else {
+      const i=ctrl?ctrl.interfaceNumber:0;
+      const line=new Uint8Array(7); line.set(new Uint8Array(u32.buffer)); line[6]=8;
+      await send('class','interface',0x20,0,i,line);
+      await send('class','interface',0x22,vid===0x1A86?0x00:0x01,i);
+    }
+    let stop=false;
+    this.readable=new ReadableStream({
+      pull:async c=>{
+        while(!stop){
+          const r=await d.transferIn(this.in.endpointNumber,this.in.packetSize);
+          if(r.status==='stall'){ await d.clearHalt('in',this.in.endpointNumber); continue; }
+          if(r.data && r.data.byteLength){ c.enqueue(new Uint8Array(r.data.buffer.slice(0))); return; }
+        }
+      },
+      cancel(){ stop=true; }
+    });
+    this.writable=new WritableStream({
+      write:async chunk=>{ await d.transferOut(this.out.endpointNumber,chunk); }
+    });
+  }
+  async close(){ await this.d.close(); }
+}
+</script>
+  <script>
+    // ===== Web Serial base =====
+    if (!('usb' in navigator)) alert('Buka halaman ini di Chrome Android lewat link https.');
+    const ui = {
+      status: document.getElementById('status'),
+      baud: document.getElementById('baud'),
+      btnConnect: document.getElementById('btnConnect'),
+      btnDisconnect: document.getElementById('btnDisconnect'),
+      btnNavigator: document.getElementById('btnNavigator'),
+      log: document.getElementById('log'),
+      input: document.getElementById('input'),
+      btnSend: document.getElementById('btnSend'),
+      btnClear: document.getElementById('btnClear'),
+      btnSave: document.getElementById('btnSave'),
+      chkCR: document.getElementById('chkCR'),
+      chkLF: document.getElementById('chkLF'),
+      // navigator
+      navBackdrop: document.getElementById('navBackdrop'),
+      btnCloseNav: document.getElementById('btnCloseNav'),
+      btnReload: document.getElementById('btnReload'),
+      btnDump: document.getElementById('btnDump'),
+      autoReload: document.getElementById('autoReload'),
+      canvas: document.getElementById('navigator-screen')
+    };
+
+    const textDecoder = new TextDecoder();
+    let port = null;
+    let reader = null;        // ReadableStreamDefaultReader<Uint8Array>
+    let writer = null;        // WritableStreamDefaultWriter<string>
+    let writableClosed = null;
+    let keepReading = false;
+
+    // Capture mode for "display dump"
+    let captureDump = null;  // {buffer: string}
+    let autoReloadInterval = null; // periodic while navigator open
+	let rxBuffer = new Uint8Array();
+
+    function setUIConnected(connected){
+      ui.btnConnect.disabled = connected;
+      ui.btnDisconnect.disabled = !connected;
+      ui.status.textContent = connected ? 'Connected' : 'Disconnected';
+      ui.status.style.color = connected ? 'var(--ok)' : 'var(--muted)';
+    }
+    function appendLog(text, cls){
+      const toAppend = String(text ?? "");
+      // Colors per line are ignored to keep a single container node
+      const el=document.createElement('span');
+      el.textContent=toAppend;
+      if(cls) el.style.color=cls.trim();
+      ui.log.appendChild(el);
+      ui.log.scrollTop = ui.log.scrollHeight;
+    }
+
+    async function connect(){
+      try{
+        const filters = [
+          { usbVendorId: 0x303A }, // Espressif (ESP32-C5, etc.)
+          { usbVendorId: 0x1A86 }, // CH340-based ESP32
+          { usbVendorId: 0x10C4 }, // Silicon Labs CP210x
+          { usbVendorId: 0x1001 },
+          { usbVendorId: 0x8119 },
+          { usbVendorId: 0x239A },
+          { usbVendorId: 0x811B },
+          { usbVendorId: 0x011B },
+          { usbVendorId: 0x811C },
+          { usbVendorId: 0x82D4 }
+        ];
+        port = await usbSerial.requestPort({ filters });
+        await port.open({
+          baudRate: Number(ui.baud.value),
+          dataBits: 8, stopBits: 1, parity: 'none', flowControl: 'none'
+        });
+
+        reader = port.readable.getReader();
+
+        const textEncoder = new TextEncoderStream();
+        writableClosed = textEncoder.readable.pipeTo(port.writable);
+        writer = textEncoder.writable.getWriter();
+
+        keepReading = true;
+        setUIConnected(true);
+        appendLog('\n✔ Port opened at ' + ui.baud.value + ' bps');
+        appendLog('\nUSB ' + port.d.vendorId.toString(16) + ':' + port.d.productId.toString(16) + ' ' + (port.d.productName || '') + '\n');
+        readLoop();
+      }catch(err){
+        appendLog('\nFail connecting: ' + err.message, 'var(--err)\n');
+        await disconnect();
+      }
+    }
+    async function disconnect(){
+      try{
+        keepReading = false;
+        if (reader){ try{ await reader.cancel(); }catch{} reader.releaseLock(); }
+        if (writer){ try{ await writer.close(); }catch{} writer.releaseLock(); }
+        if (port){ try{ await port.close(); }catch{} }
+      } finally {
+        port = reader = writer = null;
+        setUIConnected(false);
+        appendLog('\n⏏ Disconnected\n');
+      }
+    }
+    function concatBuffer(a, b){
+      const c = new Uint8Array(a.length + b.length);
+      c.set(a, 0);
+      c.set(b, a.length);
+      return c;
+    }
+    async function readLoop(){
+      try{
+        while (keepReading && reader){
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          rxBuffer = concatBuffer(rxBuffer, value);
+          while (rxBuffer.length){
+            if (rxBuffer[0] === 0xAA){
+              if (rxBuffer.length < 2) break; // need size byte
+              const size = rxBuffer[1];
+              if (size < 3) { rxBuffer = rxBuffer.slice(1); continue; }
+              if (rxBuffer.length < size) break; // wait for full packet
+              const packet = rxBuffer.slice(0, size);
+              rxBuffer = rxBuffer.slice(size);
+              await renderTFT(packet);
+              continue;
+            }
+            const nextIdx = rxBuffer.indexOf(0xAA);
+            let textBytes;
+            if (nextIdx === -1){
+              textBytes = rxBuffer;
+              rxBuffer = new Uint8Array();
+            } else {
+              textBytes = rxBuffer.slice(0, nextIdx);
+              rxBuffer = rxBuffer.slice(nextIdx);
+            }
+            const chunkText = textDecoder.decode(textBytes);
+            if (captureDump){
+              captureDump.buffer += chunkText;
+              if (captureDump.buffer.includes('[End of Dump]')){
+                const buf = captureDump.buffer;
+                captureDump = null;
+                try {
+                  const bytes = parseDumpToBytes(buf);
+                  appendLog('← [display dump] '+ bytes.length +' bytes', 'var(--warn)');
+                  await renderTFT(bytes);
+                } catch (e){
+                  appendLog('fail parsing dump: ' + e.message, 'var(--err)');
+                }
+              }
+            } else {
+              appendLog(chunkText);
+              }
+            if (nextIdx === -1) break;
+          }
+        }
+      } catch(err){
+        appendLog('\nError reading: ' + err.message + '\n', 'var(--warn)');
+      }
+    }
+
+    async function sendLine(textOverride){
+      const text = (textOverride ?? ui.input.value);
+      if (!text || !writer) return;
+      let suffix = '';
+      if (ui.chkCR.checked) suffix += '\r';
+      if (ui.chkLF.checked) suffix += '\n';
+      try{
+        await writer.write(text + suffix);
+        appendLog('\n→ ' + text + '\n', 'var(--muted)');
+        if (!textOverride){ ui.input.value=''; ui.input.focus(); }
+      }catch(err){
+        appendLog('\nError sending: ' + err.message + '\n', 'var(--err)');
+      }
+    }
+
+    function saveLog(){
+      const lines = Array.from(ui.log.childNodes).map(n => n.textContent).join('');
+      const blob = new Blob([lines], { type: 'text/plain' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      const ts = new Date().toISOString().replace(/[:.]/g,'-');
+      a.download = `serial-log-${ts}.txt`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+
+    navigator.usb?.addEventListener('disconnect', (e)=>{
+      if (port && e.device === port.d){ appendLog('\nPort stopped'); disconnect(); }
+    });
+
+    ui.btnConnect.addEventListener('click', connect);
+    ui.btnDisconnect.addEventListener('click', disconnect);
+    ui.btnSend.addEventListener('click', ()=>sendLine());
+    ui.input.addEventListener('keydown', (ev)=>{
+      if (ev.key === 'Enter') sendLine();
+      if (ev.ctrlKey && ev.key.toLowerCase() === 'k') { ui.log.textContent = ''; ev.preventDefault(); }
+    });
+    ui.btnClear.addEventListener('click', ()=> ui.log.textContent = '');
+    ui.btnSave.addEventListener('click', saveLog);
+
+    // ===== Navigator =====
+    function openNavigator(){
+      sendLine('display start');
+      sendLine('nav next');
+      sendLine('nav prev');
+      ui.navBackdrop.classList.add('show');
+      ui.navBackdrop.setAttribute('aria-hidden', 'false');
+      startAutoReload();
+    }
+    function closeNavigator(){
+      sendLine('display stop');
+      ui.navBackdrop.classList.remove('show');
+      ui.navBackdrop.setAttribute('aria-hidden', 'true');
+      stopAutoReload();
+    }
+    ui.btnNavigator.addEventListener('click', openNavigator);
+    ui.btnCloseNav.addEventListener('click', closeNavigator);
+
+    // Map button clicks to serial commands "nav <direction>"
+    document.addEventListener('click', async (ev)=>{
+      const btn = ev.target.closest('.navbtn');
+      if (!btn) return;
+      const dir = btn.getAttribute('data-dir');
+      if (!dir) return;
+      await sendLine('nav ' + dir.toLowerCase());
+      // 500ms after, dump screen data
+      // setTimeout(triggerDump, 500);
+    });
+
+    // Keyboard shortcuts while dialog open
+    document.addEventListener('keydown', async (ev)=>{
+      if (ui.navBackdrop.classList.contains('show') === false) return;
+      const key = ev.key;
+      let dir = null;
+      if (key === 'ArrowUp') dir = 'up';
+      else if (key === 'ArrowDown') dir = 'down';
+      else if (key === 'ArrowLeft') dir = 'prev';
+      else if (key === 'ArrowRight') dir = 'next';
+      else if (key === 'Enter') dir = 'sel';
+      else if (key === 'Backspac
