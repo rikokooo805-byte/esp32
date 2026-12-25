@@ -5,23 +5,40 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Terminal Bruce</title>
 <style>
-:root{--bg:#1b1f2a;--panel:#262c3a;--fg:#eef1f6;--mut:#a8b1c4;--acc:#ffb000}
+:root{--bg:#1b1f2a;--panel:#262c3a;--fg:#eef1f6;--mut:#a8b1c4;--acc:#ffb000;--fs:13px}
 *{box-sizing:border-box}
-body{margin:0 auto;max-width:560px;padding:10px;background:var(--bg);color:var(--fg);font:15px system-ui,sans-serif}
-.row{display:flex;gap:6px;margin:6px 0;align-items:center}
-button,input{font:inherit;color:var(--fg);background:var(--panel);border:1px solid #3b445a;border-radius:8px;padding:10px;min-height:44px}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px system-ui,sans-serif;display:flex;flex-direction:column;height:100dvh;padding:8px;gap:6px}
+.row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+button,input,select{font:inherit;color:var(--fg);background:var(--panel);border:1px solid #3b445a;border-radius:8px;padding:8px 10px;min-height:44px}
 button{flex:1;touch-action:manipulation}
-button:active,.utama{background:var(--acc);color:#1b1200}
-#st{flex:2;color:var(--mut)}
-canvas{display:block;width:100%;background:#000;border:8px solid #0c0e13;border-radius:12px}
-.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:8px 0}
-#log{height:30vh;overflow:auto;white-space:pre-wrap;word-break:break-all;background:#10131a;border-radius:8px;padding:8px;font:13px monospace}
+button:active,.utama,button.on{background:var(--acc);color:#1b1200}
+#st{flex:3;color:var(--mut);min-width:140px}
+main{flex:1;min-height:0;display:flex;flex-direction:column;gap:8px}
+#kiri{display:flex;flex-direction:column;gap:6px}
+#kanan{flex:1;min-height:220px;display:flex;flex-direction:column;gap:6px}
+canvas{display:block;max-width:100%;max-height:38dvh;margin:auto;background:#000;border:6px solid #0c0e13;border-radius:10px;width:100%;object-fit:contain}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+#log{flex:1;min-height:100px;overflow:auto;white-space:pre-wrap;word-break:break-all;background:#10131a;border-radius:8px;padding:8px;font:var(--fs) monospace}
 #cmd{flex:4;min-width:0}
+@media (min-width:700px) and (orientation:landscape){
+main{flex-direction:row}
+#kiri{width:55%;overflow:auto}
+canvas{max-height:56dvh}
+}
+body.besar #kanan,body.besar .pad{display:none}
+body.besar #kiri{width:100%;flex:1}
+body.besar canvas{max-height:100%;flex:1;min-height:0}
 </style>
 </head>
 <body>
-<div class="row"><span id="st">Belum tersambung</span><button id="con" class="utama">Sambungkan</button></div>
+<div class="row"><span id="st">Belum tersambung</span>
+<select id="baud"><option>9600</option><option>57600</option><option selected>115200</option><option>230400</option><option>460800</option><option>921600</option></select>
+<button id="con" class="utama">Sambungkan</button><button id="dis">Putuskan</button><button id="full">Layar penuh</button></div>
+<main>
+<section id="kiri">
 <canvas id="tft" width="320" height="240"></canvas>
+<div class="row"><button id="zoom">Perbesar</button><button id="shot">Simpan gambar</button><button id="auto">Muat otomatis</button></div>
 <div class="pad">
 <button data-c="display start">Mulai layar</button>
 <button data-c="nav up">▲ Atas</button>
@@ -33,16 +50,27 @@ canvas{display:block;width:100%;background:#000;border:8px solid #0c0e13;border-
 <button data-c="nav down">▼ Bawah</button>
 <button data-c="display stop">Stop layar</button>
 </div>
-<div class="row"><button data-c="help">help</button><button data-c="info">info</button><button data-c="webui">webui</button><button id="clr">Bersihkan</button></div>
+</section>
+<section id="kanan">
+<div class="row"><button data-c="help">help</button><button data-c="info">info</button><button data-c="display info">display info</button><button data-c="webui">webui</button></div>
+<div class="row" id="fav"></div>
+<div class="row"><button id="add">+ Pintasan</button><button id="hex">HEX</button><button id="time">Jam</button><button id="minus">A−</button><button id="plus">A+</button><button id="save">Simpan log</button><button id="clr">Bersihkan</button></div>
+<div id="stat" style="color:var(--mut)">Diterima 0 byte, 0 paket layar</div>
 <div id="log"></div>
-<div class="row"><input id="cmd" placeholder="Ketik perintah" autocomplete="off"><button id="send">Kirim</button></div>
+<div class="row"><button id="old" style="flex:0">↑</button><input id="cmd" placeholder="Ketik perintah" autocomplete="off"><button id="send">Kirim</button></div>
+</section>
+</main>
 <script>
 const $=id=>document.getElementById(id);
 const cv=$('tft'),g=cv.getContext('2d');
 let dev=null,epIn,epOut,buf=[];
 const dec=new TextDecoder();
 
+let rx=0,pk=0,hex=false,jam=false,timer=null,font=13,hist=[],hp=0,fav=[];
+try{fav=JSON.parse(localStorage.getItem('fav'))||[];}catch(e){}
+const stat=()=>$('stat').textContent=`Diterima ${rx} byte, ${pk} paket layar`;
 function log(t){
+  if(jam&&t.startsWith('\n> ')) t='\n['+new Date().toLocaleTimeString('id-ID')+']'+t;
   const l=$('log');
   l.textContent=(l.textContent+t).slice(-20000);
   l.scrollTop=l.scrollHeight;
@@ -65,7 +93,8 @@ async function connect(){
     if(ctrl&&!ch34&&!cp) await d.claimInterface(ctrl.interfaceNumber);
     await d.claimInterface(n);
     const send=(requestType,recipient,request,value,index,body)=>d.controlTransferOut({requestType,recipient,request,value,index},body);
-    const baud=new Uint8Array([0,0xC2,1,0]); // 115200
+    const rate=+$('baud').value;
+    const baud=new Uint8Array(new Uint32Array([rate]).buffer);
     if(cp){
       await send('vendor','interface',0x00,1,n);
       await send('vendor','interface',0x1E,0,n,baud);
@@ -73,7 +102,11 @@ async function connect(){
       await send('vendor','interface',0x07,0x0300,n);
     }else if(ch34){
       await send('vendor','device',0xA1,0,0);
-      await send('vendor','device',0x9A,0x1312,0xCC83);
+      let factor=Math.floor(1532620800/rate),div=3;
+      while(factor>0xfff0&&div){factor>>=3;div--;}
+      factor=0x10000-factor;
+      if(rate===921600){factor=0xf300;div=7;}
+      await send('vendor','device',0x9A,0x1312,(factor&0xff00)|div|0x80);
       await send('vendor','device',0x9A,0x2518,0x00C3);
       await send('vendor','device',0xA4,0xFFFF,0);
     }else{
@@ -85,7 +118,7 @@ async function connect(){
     epOut=data.alternate.endpoints.find(e=>e.type==='bulk'&&e.direction==='out');
     dev=d;
     $('st').textContent='Tersambung '+(d.productName||'');
-    log('Tersambung pada 115200\n');
+    log('Tersambung pada '+rate+', USB '+d.vendorId.toString(16)+':'+d.productId.toString(16)+'\n');
     read(d);
   }catch(e){ log('Gagal tersambung: '+e.message+'\n'); }
 }
@@ -105,6 +138,8 @@ async function read(d){
 
 // Paket layar: AA, ukuran, kode gambar, parameter. Sisanya teks biasa.
 function feed(bytes){
+  rx+=bytes.length;
+  if(hex) log([...bytes].map(b=>b.toString(16).padStart(2,'0')).join(' ')+' ');
   for(const b of bytes) buf.push(b);
   let text=[];
   while(buf.length){
@@ -114,13 +149,14 @@ function feed(bytes){
       if(size>=3&&(fn<=21||fn===99)){
         if(buf.length<size) break;
         try{ draw(fn,buf.slice(3,size)); }catch(e){ log('\nGambar gagal: '+e.message+'\n'); }
-        buf.splice(0,size);
+        pk++; buf.splice(0,size);
         continue;
       }
     }
     text.push(buf.shift());
   }
-  if(text.length) log(dec.decode(new Uint8Array(text),{stream:true}));
+  stat();
+  if(text.length&&!hex) log(dec.decode(new Uint8Array(text),{stream:true}));
 }
 
 const color=c=>`rgb(${(c>>11&31)*255/31|0},${(c>>5&63)*255/63|0},${(c&31)*255/31|0})`;
@@ -174,9 +210,33 @@ async function cmd(t){
 }
 
 $('con').onclick=connect;
+function showFav(){
+  $('fav').replaceChildren(...fav.map((f,i)=>{
+    const b=document.createElement('button'); b.textContent=f; let t,held=false;
+    b.onpointerdown=()=>{held=false;t=setTimeout(()=>{held=true;fav.splice(i,1);keep();},800);};
+    b.onpointerup=b.onpointerleave=()=>clearTimeout(t);
+    b.onclick=()=>{if(!held)cmd(f);};
+    return b;
+  }));
+}
+function keep(){try{localStorage.setItem('fav',JSON.stringify(fav));}catch(e){} showFav();}
+function download(name,url){const a=document.createElement('a');a.href=url;a.download=name;a.click();}
+showFav();
+$('add').onclick=()=>{const t=$('cmd').value.trim(); if(!t)return log('\nKetik dulu perintahnya di kotak bawah, lalu tekan + Pintasan. Tekan lama pintasan untuk menghapus.\n'); fav.push(t);keep();$('cmd').value='';};
+$('dis').onclick=async()=>{const d=dev;dev=null;buf=[];if(d){try{await d.close();}catch(e){}}$('st').textContent='Belum tersambung';};
+$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen?.();
+$('zoom').onclick=()=>$('zoom').textContent=document.body.classList.toggle('besar')?'Perkecil':'Perbesar';
+$('shot').onclick=()=>download('layar.png',cv.toDataURL());
+$('auto').onclick=()=>{if(timer){clearInterval(timer);timer=null;}else timer=setInterval(()=>{if(dev)cmd('display dump');},2000);$('auto').classList.toggle('on',!!timer);};
+$('hex').onclick=()=>{hex=!hex;$('hex').classList.toggle('on',hex);};
+$('time').onclick=()=>{jam=!jam;$('time').classList.toggle('on',jam);};
+const size=n=>{font=Math.min(22,Math.max(10,font+n));document.documentElement.style.setProperty('--fs',font+'px');};
+$('minus').onclick=()=>size(-1); $('plus').onclick=()=>size(1);
+$('save').onclick=()=>download('log.txt',URL.createObjectURL(new Blob([$('log').textContent],{type:'text/plain'})));
+$('old').onclick=()=>{if(hist.length){hp=(hp+hist.length-1)%hist.length;$('cmd').value=hist[hp];}};
 document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>cmd(b.dataset.c));
 $('clr').onclick=()=>$('log').textContent='';
-const sendInput=()=>{const t=$('cmd').value.trim(); if(t){cmd(t);$('cmd').value='';}};
+const sendInput=()=>{const t=$('cmd').value.trim(); if(t){hist.push(t);hp=hist.length;cmd(t);$('cmd').value='';}};
 $('send').onclick=sendInput;
 $('cmd').onkeydown=e=>{if(e.key==='Enter')sendInput();};
 </script>
